@@ -136,6 +136,30 @@ fn compression_round_trips_exactly_without_rounding() {
     );
 }
 
+#[test]
+fn compressed_meshes_share_a_view_for_each_kind_of_data() {
+    let mut asset = Asset::new("test");
+    let meshes: Vec<_> = (2..12).map(|n| grid(&mut asset, n, "part")).collect();
+    show(&mut asset, &meshes);
+    let mut small = asset.clone();
+    small
+        .compress(&CompressOptions { float_bits: None })
+        .unwrap();
+    assert!(small.validate().is_valid(), "{:?}", small.validate());
+    // Positions, normals, texture coordinates and indices.
+    assert_eq!(small.document.buffer_views.len(), 4);
+    let mut back = Asset::from_slice(&small.to_glb().unwrap()).unwrap();
+    back.decompress().unwrap();
+    for mesh in &back.document.meshes {
+        for accessor in mesh.primitives[0].attributes.values() {
+            assert_eq!(
+                back.packed(*accessor).unwrap(),
+                asset.packed(*accessor).unwrap()
+            );
+        }
+    }
+}
+
 /// Adds values as a vertex attribute of the only mesh.
 fn attribute<const N: usize>(
     asset: &mut Asset,

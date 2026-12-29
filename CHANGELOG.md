@@ -5,6 +5,15 @@ and the crate uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-29
+
+### Changed
+
+- `compress` puts data of one kind into one buffer view. Files with many
+  meshes or animation channels become smaller.
+- `instance_meshes` includes meshes whose material has a thickness, when their
+  nodes are not scaled.
+
 ## [0.1.0] - 2026-12-29
 
 ### Added

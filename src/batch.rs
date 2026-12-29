@@ -87,6 +87,7 @@ impl Asset {
         let mut output = 0usize;
         for scene in 0..self.document.scenes.len() {
             let mut still = self.still_nodes(scene)?;
+            still.retain(|item| !self.has_thickness(&self.document.meshes[item.mesh]));
             if options.keep_named {
                 still.retain(|s| self.document.nodes[s.node].name.is_none());
             }
@@ -189,8 +190,9 @@ impl Asset {
     /// `EXT_mesh_gpu_instancing`, which readers must then support, and returns
     /// how many draw calls that saves. The data stays as small as it was.
     /// Empty nodes are removed as in [`Asset::join_meshes`], and the same
-    /// nodes and materials are left alone, except that meshes may have extras.
-    /// So are mirrored and sheared nodes.
+    /// nodes and materials are left alone, except that meshes may have extras
+    /// and that materials may have a thickness where no node is scaled.
+    /// Mirrored and sheared nodes are left alone too.
     pub fn instance_meshes(&mut self, least: usize) -> Result<usize> {
         self.ready_to_batch()?;
         let mut saved = 0;
@@ -198,7 +200,11 @@ impl Asset {
         for scene in 0..self.document.scenes.len() {
             let mut shown: BTreeMap<usize, Vec<(usize, Placement)>> = BTreeMap::new();
             for item in self.still_nodes(scene)? {
-                if let Some(placement) = decompose(&item.world) {
+                let Some(placement) = decompose(&item.world) else {
+                    continue;
+                };
+                let scaled = placement.scale.iter().any(|s| (s - 1.0).abs() > 1e-5);
+                if !(scaled && self.has_thickness(&self.document.meshes[item.mesh])) {
                     let list = shown.entry(item.mesh).or_default();
                     list.push((item.node, placement));
                 }
@@ -311,29 +317,39 @@ impl Asset {
         Ok(found)
     }
 
-    /// Whether every primitive draws the same from any node and in any order.
+    /// The materials of a primitive, those of its variants included.
+    fn materials_of(&self, primitive: &Primitive) -> Vec<Option<&Material>> {
+        let variants = primitive.extensions.get(VARIANTS);
+        let mappings = variants.and_then(|v| v.get("mappings")?.as_array());
+        let others = mappings.into_iter().flatten();
+        let others = others.filter_map(|m| Some(m.get("material")?.as_u64()? as usize));
+        let own = primitive.material.map(Index::get);
+        let all = own.into_iter().chain(others);
+        all.map(|index| self.document.materials.get(index))
+            .collect()
+    }
+
+    /// Whether a material has a thickness, which grows with the node's scale.
+    fn has_thickness(&self, mesh: &Mesh) -> bool {
+        let mut materials = mesh.primitives.iter().flat_map(|p| self.materials_of(p));
+        materials.any(|material| {
+            material.is_some_and(|m| m.extensions.contains_key("KHR_materials_volume"))
+        })
+    }
+
+    /// Whether every primitive draws the same from any node of the same scale
+    /// and in any order.
     fn is_plain(&self, mesh: &Mesh) -> bool {
-        let materials = |primitive: &Primitive| -> Vec<usize> {
-            let variants = primitive.extensions.get(VARIANTS);
-            let mappings = variants.and_then(|v| v.get("mappings")?.as_array());
-            let others = mappings.into_iter().flatten();
-            let others = others.filter_map(|m| Some(m.get("material")?.as_u64()? as usize));
-            let own = primitive.material.map(Index::get);
-            own.into_iter().chain(others).collect()
+        let steady = |material: Option<&Material>| {
+            material.is_some_and(|m| m.alpha_mode.as_deref() != Some("BLEND"))
         };
         !mesh.primitives.is_empty()
             && mesh.extensions.is_empty()
             && mesh.primitives.iter().all(|primitive| {
-                let steady = |index: usize| {
-                    self.document.materials.get(index).is_some_and(|material| {
-                        material.alpha_mode.as_deref() != Some("BLEND")
-                            && !material.extensions.contains_key("KHR_materials_volume")
-                    })
-                };
                 primitive.targets.is_empty()
                     && primitive.extensions.keys().all(|name| name == VARIANTS)
                     && primitive.attributes.contains_key("POSITION")
-                    && materials(primitive).into_iter().all(steady)
+                    && self.materials_of(primitive).into_iter().all(steady)
             })
     }
 

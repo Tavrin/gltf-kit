@@ -1,6 +1,6 @@
 //! `EXT_meshopt_compression`: writing.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use meshoptimizer_rs::codec::{self, ExpMode, IndexEncoding, VertexEncoding};
 use meshoptimizer_rs::Workspace;
@@ -38,7 +38,7 @@ impl Default for CompressOptions {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Use {
     Vertex,
     TriangleIndices,
@@ -60,19 +60,24 @@ impl Asset {
         {
             return Err(invalid("float_bits must be between 1 and 24"));
         }
-        let mut uses: BTreeMap<Index<Accessor>, Use> = BTreeMap::new();
+        let mut uses: BTreeMap<Index<Accessor>, (Use, &str)> = BTreeMap::new();
         // Weights must add up to 1 and custom attributes may hold identifiers.
         let mut exact: BTreeSet<Index<Accessor>> = BTreeSet::new();
+        self.document.visit_refs(&mut |kind, index, pointer| {
+            if kind == Kind::Accessor && pointer.contains("/EXT_mesh_gpu_instancing/") {
+                exact.insert(Index::new(*index));
+            }
+        });
         let mut directions: BTreeSet<Index<Accessor>> = BTreeSet::new();
-        let mut note = |accessor: Index<Accessor>, usage: Use| {
+        let mut note = |accessor: Index<Accessor>, usage: Use, semantic| {
             uses.entry(accessor)
-                .and_modify(|known| {
+                .and_modify(|(known, _): &mut (Use, &str)| {
                     // Shared between a triangle list and anything else.
                     if *known != usage && *known == Use::TriangleIndices {
                         *known = usage;
                     }
                 })
-                .or_insert(usage);
+                .or_insert((usage, semantic));
         };
         for primitive in self
             .document
@@ -85,7 +90,7 @@ impl Asset {
                 .iter()
                 .chain(primitive.targets.iter().flatten())
             {
-                note(*accessor, Use::Vertex);
+                note(*accessor, Use::Vertex, semantic.as_str());
                 if semantic.starts_with('_') || semantic.starts_with("WEIGHTS_") {
                     exact.insert(*accessor);
                 } else if matches!(semantic.as_str(), "NORMAL" | "TANGENT") {
@@ -101,36 +106,29 @@ impl Asset {
                     } else {
                         Use::OtherIndices
                     },
+                    "",
                 );
             }
         }
         for sampler in self.document.animations.iter().flat_map(|a| &a.samplers) {
-            note(sampler.input, Use::Animation);
-            note(sampler.output, Use::Animation);
+            note(sampler.input, Use::Animation, "");
+            note(sampler.output, Use::Animation, "");
             exact.insert(sampler.input);
             directions.insert(sampler.output);
         }
         let skins = self.document.skins.iter();
         exact.extend(skins.filter_map(|skin| skin.inverse_bind_matrices));
-        self.document.visit_refs(&mut |kind, index, pointer| {
-            if kind == Kind::Accessor && pointer.contains("/EXT_mesh_gpu_instancing/") {
-                exact.insert(Index::new(*index));
-            }
-        });
 
-        let mut asset = self.clone();
-        let mut compressed = Vec::new();
-        let mut workspace = Workspace::default();
-        let mut budget = Budget::new(self);
-        for (index, usage) in uses {
+        // Data of one kind shares a view, which keeps the JSON small.
+        let mut groups: Vec<(Use, Option<u32>, Vec<Index<Accessor>>)> = Vec::new();
+        let mut places = HashMap::new();
+        for (index, (usage, semantic)) in uses {
             let accessor = self.document.get(index)?;
             // Sparse accessors are already small, and empty ones have no data.
             if accessor.sparse.is_some() || accessor.buffer_view.is_none() || accessor.count == 0 {
                 continue;
             }
             let format = self.format(index)?;
-            let packed = self.packed(index)?;
-            budget.spend(packed.len())?;
             let scalar = usage == Use::Animation && format.element == Element::Scalar;
             let unit = directions.contains(&index)
                 && (usage == Use::Vertex || format.element == Element::Vec4);
@@ -139,62 +137,110 @@ impl Asset {
                 Some(bits) if unit => Some(bits.max(UNIT_BITS)),
                 bits => bits,
             };
-            let encoded = encode(format, &packed, usage, bits, &mut workspace);
-            let Some(encoded) = encoded.map_err(|error| {
-                invalid(format!("cannot compress accessor {}: {error}", index.raw()))
-            })?
-            else {
-                continue;
-            };
-            compressed.push((index, usage, encoded));
+            let place = *places
+                .entry((usage, semantic, format, bits))
+                .or_insert_with(|| {
+                    groups.push((usage, bits, Vec::new()));
+                    groups.len() - 1
+                });
+            groups[place].2.push(index);
         }
-        if compressed.is_empty() {
-            return Ok(());
-        }
+
+        let mut asset = self.clone();
+        let mut workspace = Workspace::default();
+        let mut budget = Budget::new(self);
         // The decoded data has no bytes in the file, only a declared size.
         let placeholder = Index::<Buffer>::new(asset.document.buffers.len() as u32);
         let mut placeholder_length = 0u64;
-        let mut views = Vec::with_capacity(compressed.len());
-        for (index, usage, encoded) in &compressed {
-            let source = asset.add_view(&encoded.bytes, None, None);
-            let source = asset
-                .document
-                .buffer_views
-                .pop()
-                .ok_or_else(|| Error::Missing(format!("buffer view {}", source.raw())))?;
-            let length = encoded.count * encoded.stride;
-            let mut payload = json!({
-                "buffer": source.buffer.raw(),
-                "byteOffset": source.byte_offset.unwrap_or(0),
-                "byteLength": source.byte_length,
-                "byteStride": encoded.stride,
-                "count": encoded.count,
-                "mode": encoded.mode,
-            });
-            if let Some(filter) = encoded.filter {
-                payload["filter"] = filter.into();
+        let mut changes = Vec::new();
+        for (usage, bits, members) in groups {
+            let mut streams: Vec<Stream> = Vec::new();
+            for index in members {
+                let packed = self.packed(index)?;
+                budget.spend(packed.len())?;
+                let bad =
+                    |error| invalid(format!("cannot compress accessor {}: {error}", index.raw()));
+                let prepared = prepare(self.format(index)?, &packed, usage, bits, &mut workspace);
+                let Some((stream, bounds)) = prepared.map_err(bad)? else {
+                    continue;
+                };
+                let same = |other: &&mut Stream| {
+                    (other.stride, other.mode, other.filter)
+                        == (stream.stride, stream.mode, stream.filter)
+                };
+                let target = match streams.iter_mut().find(same) {
+                    Some(target) => target,
+                    None => {
+                        streams.push(Stream {
+                            data: Vec::new(),
+                            indices: Vec::new(),
+                            count: 0,
+                            members: Vec::new(),
+                            ..stream
+                        });
+                        let last = streams.len() - 1;
+                        &mut streams[last]
+                    }
+                };
+                let offset = target.count * target.stride;
+                target.members.push((index, offset as u64, bounds));
+                target.count += stream.count;
+                target.data.extend(stream.data);
+                target.indices.extend(stream.indices);
             }
-            let mut view = BufferView {
-                buffer: placeholder,
-                byte_offset: (placeholder_length != 0).then_some(placeholder_length),
-                byte_length: length as u64,
-                byte_stride: (*usage == Use::Vertex).then_some(encoded.stride as u64),
-                target: match usage {
-                    Use::Vertex => Some(ARRAY_BUFFER),
-                    Use::Animation => None,
-                    _ => Some(ELEMENT_ARRAY_BUFFER),
-                },
-                ..BufferView::default()
-            };
-            view.extensions.insert(NAME.to_owned(), payload);
-            placeholder_length += (length as u64).next_multiple_of(4);
-            views.push((*index, view));
+            for stream in streams {
+                let bytes = stream
+                    .encode(&mut workspace)
+                    .map_err(|error| invalid(format!("cannot compress the data: {error}")))?;
+                let source = asset.add_view(&bytes, None, None);
+                let source = asset
+                    .document
+                    .buffer_views
+                    .pop()
+                    .ok_or_else(|| Error::Missing(format!("buffer view {}", source.raw())))?;
+                let length = stream.count * stream.stride;
+                let mut payload = json!({
+                    "buffer": source.buffer.raw(),
+                    "byteOffset": source.byte_offset.unwrap_or(0),
+                    "byteLength": source.byte_length,
+                    "byteStride": stream.stride,
+                    "count": stream.count,
+                    "mode": stream.mode,
+                });
+                if let Some(filter) = stream.filter {
+                    payload["filter"] = filter.into();
+                }
+                let mut view = BufferView {
+                    buffer: placeholder,
+                    byte_offset: (placeholder_length != 0).then_some(placeholder_length),
+                    byte_length: length as u64,
+                    byte_stride: (usage == Use::Vertex).then_some(stream.stride as u64),
+                    target: match usage {
+                        Use::Vertex => Some(ARRAY_BUFFER),
+                        Use::Animation => None,
+                        _ => Some(ELEMENT_ARRAY_BUFFER),
+                    },
+                    ..BufferView::default()
+                };
+                view.extensions.insert(NAME.to_owned(), payload);
+                placeholder_length += (length as u64).next_multiple_of(4);
+                changes.push((view, stream.members));
+            }
         }
-        for (index, view) in views {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        for (view, members) in changes {
             let view = asset.document.push(view);
-            let accessor = &mut asset.document[index];
-            accessor.buffer_view = Some(view);
-            accessor.byte_offset = None;
+            for (index, offset, bounds) in members {
+                let accessor = &mut asset.document[index];
+                accessor.buffer_view = Some(view);
+                accessor.byte_offset = (offset != 0).then_some(offset);
+                // Rounding moved values, so the declared bounds must follow.
+                if let (Some((min, max)), false) = (bounds, accessor.min.is_empty()) {
+                    (accessor.min, accessor.max) = (min, max);
+                }
+            }
         }
         // Views were addressed to the placeholder before it existed; a new
         // data buffer may have taken its index.
@@ -214,37 +260,58 @@ impl Asset {
         asset.document.push(buffer);
         asset.buffers.push(Vec::new());
         asset.document.use_extension(NAME, true);
-        // Rounding moved values, so the declared bounds must follow.
-        for (index, _, encoded) in compressed {
-            if let Some((min, max)) = encoded.bounds {
-                let accessor = &mut asset.document[index];
-                if !accessor.min.is_empty() {
-                    (accessor.min, accessor.max) = (min, max);
-                }
-            }
-        }
         asset.compact()?;
         *self = asset;
         Ok(())
     }
 }
 
-struct Encoded {
-    bytes: Vec<u8>,
+/// Smallest and largest value of each component.
+type Bounds = (Vec<f64>, Vec<f64>);
+
+/// The data of one buffer view before the codec.
+struct Stream {
     stride: usize,
     count: usize,
     mode: &'static str,
     filter: Option<&'static str>,
-    bounds: Option<(Vec<f64>, Vec<f64>)>,
+    /// Elements, filtered already; empty for indices.
+    data: Vec<u8>,
+    indices: Vec<u32>,
+    /// The accessors in it, where they start and their new bounds.
+    members: Vec<(Index<Accessor>, u64, Option<Bounds>)>,
 }
 
-fn encode(
+impl Stream {
+    fn encode(&self, workspace: &mut Workspace) -> Result<Vec<u8>, meshoptimizer_rs::Error> {
+        match self.mode {
+            "TRIANGLES" => {
+                codec::encode_index_buffer(&self.indices, IndexEncoding::DEFAULT, workspace)
+            }
+            "INDICES" => {
+                codec::encode_index_sequence(&self.indices, IndexEncoding::DEFAULT, workspace)
+            }
+            // Version 0 is the one the EXT extension allows.
+            _ => codec::encode_vertex_buffer(
+                &self.data,
+                self.count,
+                self.stride,
+                VertexEncoding::new(0, 0)?,
+                workspace,
+            ),
+        }
+    }
+}
+
+/// Unpacks indices, or pads and filters elements; `None` for data the
+/// extension cannot hold.
+fn prepare(
     format: Format,
     packed: &[u8],
     usage: Use,
     float_bits: Option<u32>,
     workspace: &mut Workspace,
-) -> Result<Option<Encoded>, meshoptimizer_rs::Error> {
+) -> Result<Option<(Stream, Option<Bounds>)>, meshoptimizer_rs::Error> {
     let size = format.size();
     let count = packed.len() / size;
     if matches!(usage, Use::TriangleIndices | Use::OtherIndices) {
@@ -265,19 +332,16 @@ fn encode(
             _ => return Ok(None),
         };
         let triangles = usage == Use::TriangleIndices && count.is_multiple_of(3);
-        let bytes = if triangles {
-            codec::encode_index_buffer(&indices, IndexEncoding::DEFAULT, workspace)?
-        } else {
-            codec::encode_index_sequence(&indices, IndexEncoding::DEFAULT, workspace)?
-        };
-        return Ok(Some(Encoded {
-            bytes,
+        let stream = Stream {
             stride: size,
             count,
             mode: if triangles { "TRIANGLES" } else { "INDICES" },
             filter: None,
-            bounds: None,
-        }));
+            data: Vec::new(),
+            indices,
+            members: Vec::new(),
+        };
+        return Ok(Some((stream, None)));
     }
     let stride = size.next_multiple_of(4);
     if stride > 256 || (usage == Use::Animation && stride != size) {
@@ -315,14 +379,14 @@ fn encode(
         codec::decode_filter_exp(&mut decoded, count, stride, workspace)?;
         bounds = Some(crate::accessor::component_bounds(format, &decoded));
     }
-    // Version 0 is the one the EXT extension allows.
-    let encoding = VertexEncoding::new(0, 0)?;
-    Ok(Some(Encoded {
-        bytes: codec::encode_vertex_buffer(&data, count, stride, encoding, workspace)?,
+    let stream = Stream {
         stride,
         count,
         mode: "ATTRIBUTES",
         filter,
-        bounds,
-    }))
+        data,
+        indices: Vec::new(),
+        members: Vec::new(),
+    };
+    Ok(Some((stream, bounds)))
 }

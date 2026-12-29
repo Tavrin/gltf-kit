@@ -268,3 +268,25 @@ fn instanced_meshes_look_the_same() {
     );
     assert_same(&before, &corners(&asset));
 }
+
+#[test]
+fn materials_with_a_thickness_are_only_instanced_unscaled() {
+    for (scale, saved) in [(1.0, 3), (2.0, 0)] {
+        let mut asset = Asset::new("test");
+        let mesh = grid(&mut asset, 3, "lens");
+        let mut glass = Material::default();
+        glass.extensions.insert(
+            "KHR_materials_volume".into(),
+            json!({"thicknessFactor": 0.1}),
+        );
+        let glass = asset.document.push(glass);
+        asset.document[mesh].primitives[0].material = Some(glass);
+        show(&mut asset, &[mesh; 4]);
+        for (index, node) in asset.document.nodes.iter_mut().enumerate() {
+            node.translation = Some([index as f64, 0.0, 0.0]);
+            node.scale = Some([scale; 3]);
+        }
+        assert_eq!(asset.join_meshes(&JoinOptions::default()).unwrap(), 0);
+        assert_eq!(asset.instance_meshes(2).unwrap(), saved);
+    }
+}
