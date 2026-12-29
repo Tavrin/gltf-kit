@@ -1,0 +1,42 @@
+[package]
+name = "gltf-kit"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+description = "Read, edit, write and validate glTF 2.0 files without losing data"
+readme = "README.md"
+keywords = ["gltf", "glb", "3d", "mesh", "validator"]
+categories = ["parser-implementations", "game-development", "graphics", "encoding"]
+repository = "https://github.com/Tavrin/gltf-kit"
+include = ["/src/**/*.rs", "/README.md", "/CHANGELOG.md", "/THIRD-PARTY.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
+
+[lib]
+name = "gltf_kit"
+
+[features]
+default = ["meshopt", "draco"]
+# Decode and encode EXT_meshopt_compression / KHR_meshopt_compression.
+meshopt = ["dep:meshoptimizer-rs"]
+# Decode KHR_draco_mesh_compression.
+draco = ["dep:draco-core"]
+
+[dependencies]
+indexmap = { version = "2", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
+meshoptimizer-rs = { version = "0.2.20", optional = true }
+draco-core = { version = "2.2", optional = true, default-features = false, features = [
+    "decoder",
+    "edgebreaker_valence_decode",
+    "legacy_bitstream_decode",
+    "point_cloud_decode",
+] }
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_code = "forbid"
+
+[profile.dev]
+debug = "line-tables-only"
+opt-level = 1
